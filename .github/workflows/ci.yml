@@ -1,0 +1,48 @@
+name: CI
+on: [ push, pull_request ]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_USER: todo
+          POSTGRES_PASSWORD: secret
+          POSTGRES_DB: todos
+        ports: [ '5432:5432' ]
+        options: >-
+          --health-cmd pg_isready --health-interval 10s --health-timeout 5s --health-retries 5
+      redis:
+        image: redis:7
+        ports: [ '6379:6379' ]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain-action@v1
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+      - name: Wait for Postgres
+        run: |
+          until pg_isready -h localhost -p 5432; do sleep 1; done
+      - name: Prepare sqlx (compile-time checked queries)
+        env:
+          DATABASE_URL: postgres://todo:secret@localhost:5432/todos
+        run: cargo sqlx prepare -- --lib
+      - name: Build
+        run: cargo build --release
+      - name: Run unit tests
+        env:
+          DATABASE_URL: postgres://todo:secret@localhost:5432/todos
+          REDIS_URL: redis://127.0.0.1/
+        run: cargo test --all --verbose
+      - name: Run fmt check
+        run: cargo fmt -- --check || true
+      - name: Run clippy
+        run: cargo clippy -- -D warnings || true

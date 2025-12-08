@@ -1,110 +1,44 @@
-use actix_web::{web, App, HttpResponse, HttpServer, Responder};
-use sea_orm::{
-    ActiveModelTrait, Database, DatabaseConnection, EntityTrait, IntoActiveModel, ModelTrait, Set,
-};
-use serde::Deserialize;
+mod config;
+mod db;
+mod repo;
+mod service;
+mod models;
+mod handlers;
+mod routes;
+mod telemetry;
+mod errors;
 
-mod todo;
-use todo::{ActiveModel as TodoModel, Entity as Todo};
+use crate::config::Settings;
+use crate::repo::TodoRepo;
+use crate::service::TodoService;
+use actix_web::{web, App, HttpServer};
+use redis::Client as RedisClient;
+use sqlx::PgPool;
+use std::sync::Arc;
+use tracing::info;
 
 #[actix_web::main]
-async fn main() {
-    let conn = db().await;
+async fn main() -> anyhow::Result<()> {
+    let settings = Settings::from_env();
+    telemetry::init_tracing(settings.otel_endpoint.clone())?;
+    info!("Starting with settings: {:?}", settings);
+
+    let pool: PgPool = db::init_pool(&settings).await?;
+    db::run_migrations(&pool).await?;
+    let repo = TodoRepo::new(pool.clone());
+
+    let redis_cli = RedisClient::open(settings.redis_url.as_str())?;
+    let svc = TodoService::new(repo, redis_cli, pool.clone());
+
+    let svc_data = web::Data::new(svc);
+
     HttpServer::new(move || {
         App::new()
-            .app_data(web::Data::new(conn.clone()))
-            .route("/todo_list", web::get().to(get_todo_list))
-            .route("/add_todo", web::post().to(add_todo))
-            .route("/todo/{id}", web::get().to(get_single_todo))
-            .route("/delete_todo/{id}", web::delete().to(delete_todo))
-            .route("/update_todo/{id}", web::put().to(update_todo))
+            .app_data(svc_data.clone())
+            .configure(routes::config)
     })
-        .bind("127.0.0.1:8080")
-        .unwrap()
+        .bind(&settings.bind_addr)?
         .run()
-        .await
-        .unwrap();
-}
-
-async fn get_todo_list(conn: web::Data<DatabaseConnection>) -> impl Responder {
-    let todos = Todo::find().all(conn.get_ref()).await.unwrap();
-    let todos_json = serde_json::to_string_pretty(&todos).unwrap();
-    HttpResponse::Ok().body(todos_json)
-}
-
-async fn add_todo(
-    conn: web::Data<DatabaseConnection>,
-    todo_req: web::Json<TodoRequest>,
-) -> impl Responder {
-    let todo = TodoModel {
-        content: Set(todo_req.content.clone()),
-        ..Default::default()
-    };
-    todo.insert(conn.get_ref()).await.unwrap();
-    HttpResponse::Ok().body("Todo added successfully")
-}
-
-async fn get_single_todo(
-    conn: web::Data<DatabaseConnection>,
-    path: web::Path<i32>,
-) -> impl Responder {
-    let id = path.into_inner();
-    let todo_op = Todo::find_by_id(id).one(conn.get_ref()).await.unwrap();
-    match todo_op {
-        None => {
-            let msg: String = format!("Todo with id: {id} not found");
-            HttpResponse::NotFound().body(msg)
-        }
-        Some(todo) => {
-            let todo_json = serde_json::to_string_pretty(&todo).unwrap();
-            HttpResponse::Ok().body(todo_json)
-        }
-    }
-}
-
-async fn delete_todo(conn: web::Data<DatabaseConnection>, path: web::Path<i32>) -> impl Responder {
-    let id = path.into_inner();
-    let todo_op = Todo::find_by_id(id).one(conn.get_ref()).await.unwrap();
-    match todo_op {
-        None => {
-            let msg: String = format!("Todo with id: {id} not found");
-            HttpResponse::NotFound().body(msg)
-        }
-        Some(todo) => {
-            todo.delete(conn.get_ref()).await.unwrap();
-            HttpResponse::Ok().body("Todo deleted successfully")
-        }
-    }
-}
-
-async fn update_todo(
-    conn: web::Data<DatabaseConnection>,
-    path: web::Path<i32>,
-    todo_req: web::Json<TodoRequest>,
-) -> impl Responder {
-    let id = path.into_inner();
-    let todo_op = Todo::find_by_id(id).one(conn.get_ref()).await.unwrap();
-    match todo_op {
-        None => {
-            let msg: String = format!("Todo with id: {id} not found");
-            HttpResponse::NotFound().body(msg)
-        }
-        Some(todo) => {
-            let mut todo = todo.into_active_model();
-            todo.content = Set(todo_req.content.clone());
-            todo.update(conn.get_ref()).await.unwrap();
-            HttpResponse::Ok().body("Todo updated successfully")
-        }
-    }
-}
-
-async fn db() -> DatabaseConnection {
-    let conn = Database::connect("postgres://postgres:123456@localhost:5432/todo_list")
-        .await
-        .unwrap();
-    conn
-}
-#[derive(Deserialize)]
-struct TodoRequest {
-    content: String,
+        .await?;
+    Ok(())
 }
